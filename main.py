@@ -1,5 +1,6 @@
 import os
 import sys
+from array import array
 
 
 def _expand(g, frontier, mark, other, stride):
@@ -39,6 +40,112 @@ def _expand(g, frontier, mark, other, stride):
     return nf
 
 
+def _bidirectional(raw, s, e, stride):
+    """Bidirectional BFS, always expanding the smaller frontier.
+
+    The grid keeps its row-end newlines as walls and gains a wall row
+    above and below, so no neighbour index leaves the grid or wraps a
+    row and no bounds checks are needed. Before an expansion the two
+    sides have not met, so the answer is at least da+db+1; contact
+    during the expansion exhibits a path of exactly that length, which
+    proves the first contact optimal even though the smaller frontier
+    may expand many levels in a row. A trapped side exhausts its whole
+    region quickly, which settles no-path mazes fast.
+    """
+    pad = b"\n" * stride
+    g = bytearray(pad + raw + pad)
+    s += stride
+    e += stride
+    g[s] = 1
+    g[e] = 2
+    fa = [s]
+    fb = [e]
+    da = 0
+    db = 0
+    while fa and fb:
+        if len(fa) <= len(fb):
+            fa = _expand(g, fa, 1, 2, stride)
+            if fa is None:
+                return da + db + 1
+            da += 1
+        else:
+            fb = _expand(g, fb, 2, 1, stride)
+            if fb is None:
+                return da + db + 1
+            db += 1
+    return -1
+
+
+def _astar(raw, s, e, stride, sr, sc, er, ec, budget):
+    """A* with a Manhattan heuristic and Dial buckets, or None if the
+    search pops more than `budget` cells (the caller then falls back to
+    bidirectional BFS, so a misleading heuristic costs bounded work).
+
+    A step toward E keeps f = g+h unchanged and a step away raises it
+    by 2, so the whole priority queue is two lists: bucket f and bucket
+    f+2. On open or sparsely walled grids this explores only a narrow
+    band around a shortest route instead of the whole reachable area.
+    """
+    pad = b"\n" * stride
+    g = bytearray(pad + raw + pad)
+    s += stride
+    e += stride
+    g[e] = 46  # E is an ordinary open cell for the search
+    dist = array("i", [1 << 30]) * len(g)
+    h0 = abs(sr - er) + abs(sc - ec)
+    dist[s] = 0
+    cur = [(s, sr, sc)]
+    nxt = []
+    f = h0
+    popped = 0
+    while cur or nxt:
+        while cur:
+            p, r, c = cur.pop()
+            d = dist[p]
+            if d + abs(r - er) + abs(c - ec) != f:  # stale, superseded
+                continue
+            if p == e:
+                return d
+            popped += 1
+            if popped > budget:
+                return None
+            g[p] = 1  # closed
+            nd = d + 1
+            q = p + 1
+            if g[q] == 46 and nd < dist[q]:
+                dist[q] = nd
+                if c < ec:
+                    cur.append((q, r, c + 1))
+                else:
+                    nxt.append((q, r, c + 1))
+            q = p - 1
+            if g[q] == 46 and nd < dist[q]:
+                dist[q] = nd
+                if c > ec:
+                    cur.append((q, r, c - 1))
+                else:
+                    nxt.append((q, r, c - 1))
+            q = p + stride
+            if g[q] == 46 and nd < dist[q]:
+                dist[q] = nd
+                if r < er:
+                    cur.append((q, r + 1, c))
+                else:
+                    nxt.append((q, r + 1, c))
+            q = p - stride
+            if g[q] == 46 and nd < dist[q]:
+                dist[q] = nd
+                if r > er:
+                    cur.append((q, r - 1, c))
+                else:
+                    nxt.append((q, r - 1, c))
+        cur, nxt = nxt, []
+        f += 2
+        if f > h0 + 4096 and popped > 4096:
+            return None  # corridor maze: heuristic is misleading
+    return -1
+
+
 def _solve_one(raw):
     """Shortest S->E moves in one maze (bytes, rows joined by LF), or -1."""
     nl = raw.find(10)
@@ -53,40 +160,29 @@ def _solve_one(raw):
     stride = width + 1
     sr, sc = divmod(s, stride)
     er, ec = divmod(e, stride)
-    if 35 not in raw:  # no walls: Manhattan distance is the answer
+    walls = raw.count(35)  # '#'
+    if walls == 0:  # Manhattan distance is the answer
         return abs(sr - er) + abs(sc - ec)
     if height == 1 or width == 1:
         lo, hi = (s, e) if s < e else (e, s)
         if 35 in raw[lo:hi]:
             return -1
         return abs(sr - er) + abs(sc - ec)
-    # Pad with a wall row above and below; the LF at each row end is itself
-    # a wall, so no neighbour index ever leaves the grid or wraps a row.
-    pad = b"\n" * stride
-    g = bytearray(pad + raw + pad)
-    s += stride
-    e += stride
-    g[s] = 1
-    g[e] = 2
-    fa = [s]
-    fb = [e]
-    da = 0
-    db = 0
-    # Expand the smaller frontier one level at a time. Before an expansion
-    # no contact has happened, so the answer is at least da+db+1; contact
-    # during the expansion exhibits a path of exactly da+db+1 moves.
-    while fa and fb:
-        if len(fa) <= len(fb):
-            fa = _expand(g, fa, 1, 2, stride)
-            if fa is None:
-                return da + db + 1
-            da += 1
-        else:
-            fb = _expand(g, fb, 2, 1, stride)
-            if fb is None:
-                return da + db + 1
-            db += 1
-    return -1
+    cells = height * width
+    # Sparse grids: A* first, with a pop budget so corridor mazes where
+    # the heuristic misleads fall back to bidirectional BFS after
+    # bounded wasted work. Dense grids (perfect/looped mazes are about
+    # half walls) go straight to bidirectional BFS, whose frontier
+    # stays tiny in corridors; a whole-grid bitboard would instead pay
+    # grid-size cost for every step of a many-thousand-move corridor.
+    if cells >= 4000 and walls * 25 <= cells * 8:
+        budget = (cells - walls) // 8
+        if budget < 5000:
+            budget = 5000
+        ans = _astar(raw, s, e, stride, sr, sc, er, ec, budget)
+        if ans is not None:
+            return ans
+    return _bidirectional(raw, s, e, stride)
 
 
 def solve(data):
